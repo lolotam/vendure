@@ -1,0 +1,71 @@
+# XsellPoint Kuwait preview
+
+Use the repo root for all commands. The upstream monorepo's docker-compose.yml is unrelated. The store installs published Vendure 3.9.0 packages matching the checkout; edits to framework source do not rebuild them. Node 24, npm and Python 3 are needed for the local path.
+
+## Database selection
+
+`store/database.js` resolves the database from environment variables and fails closed on missing or ambiguous settings.
+
+| Situation | Selection |
+| --- | --- |
+| `DB_TYPE` unset and no `DB_*` remote fields | Local SQLite preview (`data/preview.sqlite`, ignored by git). SQLite needs only the admin and cookie secrets; a Compose `POSTGRES_PASSWORD` is ignored. |
+| `DB_TYPE=sqlite` | Local SQLite preview. Remote `DB_*` fields are rejected. |
+| `DB_TYPE=postgres` | Explicit PostgreSQL. Requires `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USERNAME` and `DB_PASSWORD`. Rejects reserved names (`postgres`, `template0`, `template1`). |
+| `DB_TYPE=mysql` | Explicit MySQL via pinned `mysql2`. Requires the same five fields. Rejects system schemas (`mysql`, `information_schema`, `performance_schema`, `sys`) and names that are not plain identifiers. |
+
+Any `DB_TYPE` other than the three above, or any remote field set without `DB_TYPE`, is rejected. Pass `POSTGRES_PASSWORD` and the secrets in the local `.env` only; remote settings belong in deployment secrets.
+
+**Runtime never synchronizes the schema.** `server`, `worker` and `import` always run with `synchronize: false` for every driver. Remote schema changes must go through reviewed, versioned migrations.
+
+**`init` is a fresh-bootstrap path, not a runtime command.**
+
+- Local SQLite: `init` enables TypeORM synchronization and refuses a database that already has countries.
+- PostgreSQL: `init` is accepted only when `ALLOW_DISPOSABLE_POSTGRES_INIT=true`, `NODE_ENV` is not `production`, and `DB_HOST` is the Compose service name `db` or a loopback address (`127.0.0.1`, `localhost`, `::1`). This is intended only for the fresh disposable Compose database below. Do not run it against any shared or production database.
+- MySQL: `init` is prohibited until reviewed migrations are available.
+
+## Fresh local preview
+
+Create store/.env from store/.env.example with different random secrets (at least 32 bytes each). Keep the file private. The snapshot and database are ignored by git. Do not initialize an existing database: `init` uses TypeORM synchronization **before** checking countries, not versioned migrations.
+
+```sh
+npm ci --prefix store
+python3 -I store/snapshot.py
+npm --prefix store run init
+npm --prefix store run import
+npm --prefix store start
+```
+
+Open http://127.0.0.1:3000/ and use a second terminal for `npm --prefix store test` and `node store/verify.js`. On subsequent starts use only the last start command. Don't run the native and container servers on the same port.
+
+## Isolated Docker staging (disposable PostgreSQL)
+
+Requires Docker Compose v2 and a fresh PostgreSQL volume. Prepare store/.env and store/data/woo.json as above. This stack binds only to loopback. Do not expose it directly to the internet. The Compose file explicitly selects `DB_TYPE=postgres` and passes `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USERNAME` and `DB_PASSWORD` (from `POSTGRES_PASSWORD`).
+
+Fresh bootstrap is a separate, explicit, one-shot profile. It is never part of `up`, and is guarded by the disposable flag and local host check described above. Run it once against a fresh volume, then start the runtime services with synchronization disabled:
+
+```sh
+shop() { docker compose --env-file store/.env -f compose.store.yml "$@"; }
+shop config --quiet
+shop build server worker importer bootstrap
+shop up -d db
+shop run --rm bootstrap
+shop run --rm importer
+shop up -d server worker
+shop ps
+curl -fsS http://127.0.0.1:3000/health
+node store/verify.js
+```
+
+If startup fails, inspect `shop logs server db worker`. `shop down` stops the stack without deleting named volumes. Do not use `down -v` to recover data. Back up PostgreSQL and assets together and test restoring them before any upgrade.
+
+## Pull request checks
+
+`.github/workflows/xsellpoint.yml` runs isolated checks on pull requests that touch the store, storefront, Compose file or the workflow itself: store tests (`npm --prefix store test`), storefront syntax (`node --check storefront/shop.js`), and the Docker image build. It requires no secrets or database service.
+
+## Migration boundaries
+
+- The public Store API snapshot is not a full WooCommerce backup. A failed download leaves the prior snapshot untouched. Import into an empty Kuwait store, one importer at a time. This is insert-only by Woo ID, not ongoing synchronization. If interrupted after variant creation, verify prices and stock before trusting a rerun; an existing variant is skipped. Use a fresh staging database for a new snapshot.
+- The preview uses one variant per listing, a primary image URL on WordPress, plain-text descriptions and category slugs. Product text is not translated. Verify the four child variations, galleries, promotions, inventory and translations against a WooCommerce export. Transfer media to durable storage and map old product URLs before retiring WordPress. The shop uses the products query, not the search index.
+- KWD is stored in fils. The Kuwait zone and zero tax rate are preview defaults. Confirm actual tax, delivery fees and service areas. Collect governorate, area, block, street, building, apartment and +965 contact number at checkout. Stock is zero and there are no shipping or payment methods.
+- Bookeey: obtain the merchant web integration specification and sandbox account. Use server-calculated totals, a unique order attempt and a hosted payment redirect. Verify status server-to-server against merchant, order, currency and exact fils before settling once. Never trust a browser return alone. Test success, cancellation, duplicate notification, timeout, mismatched amount and refund before enabling live credentials.
+- Before cutover: configure migrations, backups, scheduler, HTTPS, trusted proxy, secure cookies, rate limits, restricted Admin API access, email, redirects and monitoring. Reconcile a final snapshot during an order freeze, test purchase and refund, and retain WordPress as rollback. Remove noindex only at launch.
