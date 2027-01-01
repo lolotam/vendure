@@ -29,7 +29,18 @@ Any `DB_TYPE` other than the three above, or any remote field set without `DB_TY
 
 Provision a fresh `utf8mb4` application schema. Run `npm --prefix store run migrate` with a dedicated migration account limited to that schema (`SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `ALTER`, `DROP`, `INDEX`, `REFERENCES`). Run migrations once at a time; a successful rerun applies nothing. The baseline uses static DDL from [`store/migrations/`](migrations/). MySQL DDL cannot be rolled back in a transaction: after a partial application, restore a backup or reprovision the empty schema rather than editing migration history or using `init`.
 
-Switch to a separate account with only `SELECT`, `INSERT`, `UPDATE` and `DELETE` on that schema. Run `npm --prefix store run seed` once, then start the server and worker with the restricted account. Pass each account via deployment secrets, not repository files. Bootstrap does not enable checkout or authorize cutover.
+Switch to a separate account with only `SELECT`, `INSERT`, `UPDATE` and `DELETE` on that schema. For a fresh schema, run `npm --prefix store run seed` once; never reseed on upgrade. Pass each account via deployment secrets, not repository files.
+
+### Private MySQL runtime roles
+
+Use the same reviewed `store/Dockerfile` image for both supervised roles. Apply migrations before starting either role: the separate scheduler migration adds `scheduled_task_record` without changing the baseline. The roles use the same restricted runtime credentials and schema:
+
+- **API**: `node index.js server`. Keep port 3000 behind the private access boundary, including the Admin API. Probe `GET /health` for HTTP 200 and `{"status":"ok"}`; it is API liveness only. Check the Shop API separately for KWD and catalog data.
+- **Worker**: `node index.js worker`. Run one replica with no published port. It processes the database job queue and executes Vendure's scheduled housekeeping tasks. The API can request a task run but cannot execute one. Seed/import and the SQLite/PostgreSQL previews do not enable the scheduler.
+
+Private MySQL orders cannot transition to checkout. Do not configure mail, payment or shipment integrations, accept live orders, or expose a public route during rehearsal. This setup is not deployment or release evidence.
+
+Before upgrading, keep the prior image and a verified backup of the schema and assets. For rollback, stop both roles before restoring the prior image; don't overlap workers from different releases. The scheduler table is additive, but only keep the upgraded schema with the old image after rehearsing that combination. Otherwise restore the pre-upgrade backup as a set; do not drop the scheduler table or edit migration history as part of an image rollback.
 
 ## Fresh local preview
 
@@ -68,7 +79,7 @@ If startup fails, inspect `shop logs server db worker`. `shop down` stops the st
 
 ## Pull request checks
 
-`.github/workflows/xsellpoint.yml` runs store tests, storefront syntax and the Docker image build. The store job provisions a disposable, loopback-only MySQL 8.4 service with fixture-only credentials. It verifies clean migration and no-op rerun, independent Kuwait seeding, runtime privilege denial, Arabic and KWD fils after restart, and one real search-index job handled by the worker. Plain `npm --prefix store test` skips MySQL unless `XSP_TEST_MYSQL_PORT` points to a dedicated local fixture provisioned as in CI. Never use an existing database for that test.
+`.github/workflows/xsellpoint.yml` runs store tests, storefront syntax and the Docker image build. The store job provisions a disposable, loopback-only MySQL 8.4 service with fixture-only credentials. It verifies clean migration and no-op rerun, independent Kuwait seeding, runtime privilege denial, Arabic and KWD fils after restart, the API liveness response, a denied checkout transition, and one real search-index job plus one synthetic scheduled task handled by the worker. The API queues the scheduler probe without executing it; the probe has no external side effects. Plain `npm --prefix store test` skips MySQL unless `XSP_TEST_MYSQL_PORT` points to a dedicated local fixture provisioned as in CI. Never use an existing database for that test.
 
 ## Migration boundaries
 
