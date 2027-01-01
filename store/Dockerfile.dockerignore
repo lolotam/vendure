@@ -5,6 +5,9 @@ store/**
 !store/package-lock.json
 !store/*.js
 store/*.test.js
+!store/migrations/
+store/migrations/**
+!store/migrations/*.js
 !storefront/
 !storefront/**
 **/.env*

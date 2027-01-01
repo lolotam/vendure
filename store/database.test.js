@@ -270,7 +270,7 @@ test('fresh local SQLite init enables synchronization', () => {
     assert.equal(connectionOptions(settings).synchronize, true);
 });
 
-test('MySQL init is prohibited until reviewed migrations land', () => {
+test('MySQL init stays prohibited even when migrations are available', () => {
     assert.throws(
         () => resolveDatabase(mysqlEnv, 'init'),
         /migrations/i,
@@ -350,6 +350,12 @@ test('disposable PostgreSQL init is rejected in production', () => {
     );
 });
 
+test('migrations are explicit, MySQL-only, and never enable synchronization', () => {
+    assert.equal(resolveDatabase(mysqlEnv, 'migrate').synchronize, false);
+    assert.throws(() => resolveDatabase(previewEnv, 'migrate'), /DB_TYPE=mysql/);
+    assert.throws(() => resolveDatabase(postgresEnv, 'migrate'), /DB_TYPE=mysql/);
+});
+
 test('unknown modes fail closed', () => {
-    assert.throws(() => resolveDatabase(previewEnv, 'migrate'), /mode/i);
+    assert.throws(() => resolveDatabase(previewEnv, 'unknown'), /mode/i);
 });

@@ -7,6 +7,7 @@
     "test": "node --test",
     "start": "node index.js",
     "init": "node index.js init",
+    "migrate": "node index.js migrate",
     "seed": "node index.js seed",
     "import": "node index.js import"
   },

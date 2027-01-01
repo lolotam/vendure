@@ -1,7 +1,7 @@
 name: XsellPoint store
 
 # Isolated checks for the XsellPoint store, storefront and container image.
-# No secrets, database service or deployment credentials are used.
+# MySQL is disposable and uses fixture-only credentials; no deployment secrets are used.
 on:
     pull_request:
         paths:
@@ -23,6 +23,20 @@ jobs:
         runs-on: ubuntu-latest
         permissions:
             contents: read
+        services:
+            mysql:
+                image: mysql:8.4.9@sha256:c36050afdca850f23cef85703f84c7531a5ae155a11b5ee1c60acb09937c4084
+                env:
+                    MYSQL_ROOT_PASSWORD: disposable-xsellpoint-test-root
+                    MYSQL_ROOT_HOST: '%'
+                    MYSQL_DATABASE: xspdisposableci
+                ports:
+                    - '127.0.0.1:33306:3306'
+                options: >-
+                    --health-cmd="mysql --protocol=TCP -h 127.0.0.1 -uroot -pdisposable-xsellpoint-test-root xspdisposableci -e 'SELECT 1'"
+                    --health-interval=5s
+                    --health-timeout=5s
+                    --health-retries=20
         steps:
             - uses: actions/checkout@v7.0.1
               with:
@@ -35,6 +49,8 @@ jobs:
             - name: Build native SQLite binding for isolated staging tests
               run: npm --prefix store rebuild better-sqlite3
             - name: Run store tests
+              env:
+                  XSP_TEST_MYSQL_PORT: '33306'
               run: npm --prefix store test
     storefront-syntax:
         name: storefront syntax
