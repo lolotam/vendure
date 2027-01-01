@@ -74,6 +74,9 @@ workflows:
         - 'oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6'
     '.github/workflows/verify-actions-lock.yml':
         - 'actions/checkout@v7.0.1'
+    '.github/workflows/xsellpoint.yml':
+        - 'actions/checkout@v7.0.1'
+        - 'actions/setup-node@v7.0.0'
 dependencies:
     'actions/ai-inference@v3':
         ref: 'v3'

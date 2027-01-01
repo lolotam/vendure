@@ -1,0 +1,27 @@
+{
+  "name": "store",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "node --test",
+    "start": "node index.js",
+    "init": "node index.js init",
+    "import": "node index.js import"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@vendure/asset-server-plugin": "3.9.0",
+    "@vendure/core": "3.9.0",
+    "better-sqlite3": "12.11.1",
+    "express": "5.3.0",
+    "he": "2.0.0",
+    "mysql2": "3.16.0",
+    "pg": "8.23.1",
+    "reflect-metadata": "0.2.2"
+  },
+  "private": true
+}

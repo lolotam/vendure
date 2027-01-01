@@ -12,6 +12,7 @@ name: Nigel PR review
 # Runs when a ready PR is opened and when a draft is marked ready. A push does not start
 # another review. Add the `nigel-review` label to request one.
 #
+# Both jobs run only in vendurehq/vendure, which has access to the private ai-stack and GitHub App.
 # Only PRs from a branch in this repo, whose author has write access, are reviewed.
 # Fork PRs and bot PRs are skipped. The review job holds secrets and a checkout of the
 # private ai-stack repo, so do NOT change the trigger to `pull_request_target`.
@@ -76,6 +77,7 @@ jobs:
     review:
         name: review
         if: >-
+            github.repository == 'vendurehq/vendure' &&
             github.event_name == 'pull_request' &&
             github.event.pull_request.draft == false &&
             github.event.pull_request.user.type != 'Bot' &&
@@ -344,6 +346,7 @@ jobs:
         # A fork PR gets a read-only token, so its label cannot be removed here.
         if: >-
             always() &&
+            github.repository == 'vendurehq/vendure' &&
             (needs.review.result != 'skipped' ||
               (github.event.action == 'labeled' && github.event.label.name == 'nigel-review' &&
                 github.event.pull_request.head.repo.full_name == github.repository))

@@ -1,0 +1,70 @@
+name: xsellpoint
+x-runtime-env: &runtime-env
+  DB_TYPE: postgres
+  DB_HOST: db
+  DB_PORT: 5432
+  DB_NAME: store
+  DB_USERNAME: store
+  DB_PASSWORD: ${POSTGRES_PASSWORD:?Set database password}
+  ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set admin password}
+  COOKIE_SECRET: ${COOKIE_SECRET:?Set cookie secret}
+  TZ: Asia/Kuwait
+x-runtime: &runtime
+  build:
+    context: .
+    dockerfile: store/Dockerfile
+  environment: *runtime-env
+  volumes:
+    - assets:/app/store/data/assets
+  depends_on:
+    db:
+      condition: service_healthy
+services:
+  db:
+    image: postgres:17-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: store
+      POSTGRES_DB: store
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set database password}
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U store -d store']
+      interval: 5s
+      retries: 20
+      timeout: 3s
+  # Fresh, disposable local PostgreSQL bootstrap only. It is a separate opt-in
+  # profile, never part of `up`, and enables TypeORM synchronization once before
+  # the runtime services start with synchronization disabled.
+  bootstrap:
+    <<: *runtime
+    profiles: ['bootstrap']
+    command: ['node', 'index.js', 'init']
+    environment:
+      <<: *runtime-env
+      ALLOW_DISPOSABLE_POSTGRES_INIT: 'true'
+    restart: 'no'
+  server:
+    <<: *runtime
+    restart: unless-stopped
+    ports: ['127.0.0.1:3000:3000']
+    healthcheck:
+      test: ['CMD', 'node', '-e', "fetch('http://127.0.0.1:3000/health').then(r=>process.exit(r.ok?0:1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+  worker:
+    <<: *runtime
+    command: ['node', 'index.js', 'worker']
+    restart: unless-stopped
+  importer:
+    <<: *runtime
+    profiles: ['migration']
+    command: ['node', 'index.js', 'import']
+    volumes:
+      - assets:/app/store/data/assets
+      - ./store/data/woo.json:/app/store/data/woo.json:ro
+volumes:
+  database:
+  assets:

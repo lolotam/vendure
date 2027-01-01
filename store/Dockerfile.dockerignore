@@ -1,0 +1,12 @@
+**
+!store/
+store/**
+!store/package.json
+!store/package-lock.json
+!store/*.js
+store/*.test.js
+!storefront/
+!storefront/**
+**/.env*
+**/node_modules
+**/*.sqlite*

@@ -407,3 +407,8 @@ translations.txt
 
 # Lockfile snapshot taken by scripts/typeorm/use-version.mjs
 bun.lock.typeorm-profile-backup
+
+/store/data/
+/store/.env
+/store/*.sqlite*
+!/store/package-lock.json

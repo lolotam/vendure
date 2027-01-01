@@ -1,5 +1,7 @@
 # Vendure
 
+For XsellPoint storefront, migration, deployment or Spec Kit work, follow [AGENT.md](AGENT.md) in addition to the upstream instructions below.
+
 Headless e-commerce framework. Lerna monorepo with fixed versioning.
 
 ## Development Workflow

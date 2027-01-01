@@ -1,0 +1,61 @@
+name: XsellPoint store
+
+# Isolated checks for the XsellPoint store, storefront and container image.
+# No secrets, database service or deployment credentials are used.
+on:
+    pull_request:
+        paths:
+            - 'store/**'
+            - 'storefront/**'
+            - 'compose.store.yml'
+            - '.github/workflows/xsellpoint.yml'
+    workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+    cancel-in-progress: true
+
+jobs:
+    store-tests:
+        name: store tests
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@v7.0.1
+              with:
+                  persist-credentials: false
+            - uses: actions/setup-node@v7.0.0
+              with:
+                  node-version: '24.x'
+            - name: Install store dependencies
+              run: npm ci --prefix store --ignore-scripts
+            - name: Run store tests
+              run: npm --prefix store test
+    storefront-syntax:
+        name: storefront syntax
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@v7.0.1
+              with:
+                  persist-credentials: false
+            - uses: actions/setup-node@v7.0.0
+              with:
+                  node-version: '24.x'
+            - name: Check storefront scripts
+              run: node --check storefront/shop.js
+    container-build:
+        name: container build
+        runs-on: ubuntu-latest
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@v7.0.1
+              with:
+                  persist-credentials: false
+            - name: Build store image
+              run: docker build --file store/Dockerfile --tag xsellpoint-store:ci .
