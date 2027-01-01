@@ -3,7 +3,7 @@
 const DEFAULT_SQLITE_DATABASE = 'data/preview.sqlite';
 const DISPOSABLE_POSTGRES_INIT_FLAG = 'ALLOW_DISPOSABLE_POSTGRES_INIT';
 
-const MODES = new Set(['server', 'worker', 'import', 'init', 'seed']);
+const MODES = new Set(['server', 'worker', 'import', 'init', 'seed', 'migrate']);
 const REMOTE_FIELDS = ['DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_USERNAME', 'DB_PASSWORD'];
 
 const RESERVED_DATABASES = {
@@ -91,7 +91,7 @@ function resolveRemote(env, type, mode) {
     if (mode === 'init') {
         if (type === 'mysql') {
             throw new Error(
-                'MySQL initialization is prohibited until reviewed migrations are available',
+                'MySQL init is prohibited; run versioned migrations and then seed',
             );
         }
         if (env[DISPOSABLE_POSTGRES_INIT_FLAG] !== 'true') {
@@ -116,6 +116,7 @@ function resolveRemote(env, type, mode) {
 function resolveDatabase(env, mode = 'server') {
     if (!MODES.has(mode)) throw new Error(`Unknown mode: ${mode}`);
     const type = selectType(env);
+    if (mode === 'migrate' && type !== 'mysql') throw new Error('migrate requires DB_TYPE=mysql');
     return type === 'sqlite'
         ? resolveSqlite(env, mode)
         : resolveRemote(env, type, mode);

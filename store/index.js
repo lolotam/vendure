@@ -62,8 +62,42 @@ function createConfig(env, mode) {
     };
 }
 
+async function assertProductTable({ host, port, username, password, database }) {
+    const mysql = require('mysql2/promise');
+    const connection = await mysql.createConnection({ host, port, user: username, password, database });
+    try {
+        const [rows] = await connection.query(`
+            SELECT 1 FROM information_schema.TABLES
+            WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'product' AND TABLE_TYPE = 'BASE TABLE'
+            LIMIT 1
+        `);
+        if (rows.length === 0) throw Error('Migration verification failed: missing required base table: product');
+    } finally {
+        await connection.end();
+    }
+}
+
 async function run(mode, env) {
     const config = createConfig(env, mode);
+    if (mode === 'migrate') {
+        const { MySqlBaseline1798822470238 } = require('./migrations/1798822470238-MySqlBaseline');
+        config.dbConnectionOptions.migrations = [MySqlBaseline1798822470238];
+        config.dbConnectionOptions.logging = false;
+        // Vendure's default logger reports applied migrations before it checks for drift.
+        process.env.VENDURE_RUNNING_IN_CLI = 'true';
+        let drift;
+        const applied = await v.runMigrations(config, {
+            onDiagnostic(diagnostic) {
+                if (diagnostic.code === 'schema-out-of-sync') drift = diagnostic;
+                else console.warn(diagnostic.lines.join('\n'));
+            },
+        });
+        if (drift) throw Error(drift.lines.join('\n'));
+        await assertProductTable(config.dbConnectionOptions);
+        if (applied.length === 0) console.log('No pending migrations');
+        for (const name of applied) console.log(`Successfully ran migration: ${name}`);
+        return;
+    }
     if (mode === 'server') return v.bootstrap(config);
     const worker = await v.bootstrapWorker(config);
     if (mode === 'worker') return worker.startJobQueue();
