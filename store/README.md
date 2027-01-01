@@ -42,6 +42,26 @@ Private MySQL orders cannot transition to checkout. Do not configure mail, payme
 
 Before upgrading, keep the prior image and a verified backup of the schema and assets. For rollback, stop both roles before restoring the prior image; don't overlap workers from different releases. The scheduler table is additive, but only keep the upgraded schema with the old image after rehearsing that combination. Otherwise restore the pre-upgrade backup as a set; do not drop the scheduler table or edit migration history as part of an image rollback.
 
+### Opt-in Docker upgrade and rollback smoke test
+
+On a disposable local Docker host, use Node 24 and a Docker CLI with access to `/var/run/docker.sock`. Have `mysql:8.4` and two reviewed `store/Dockerfile` images already loaded in that daemon. Pass the local image IDs or tags in this order (the tags below are examples):
+
+```sh
+node store/test/docker-upgrade-smoke xsellpoint:13a2724 xsellpoint:9cfc7e3
+```
+
+This test is not part of `npm --prefix store test`. It never builds or pulls images, publishes ports, or reads `store/.env`. It creates an internal network, a disposable MySQL database with separate scoped migration and runtime users, and an asset volume. It checks `/health`, the Shop API's KWD channel and exact 12,345-fils Arabic fixture, the served asset bytes, and completion of a reindex job before the upgrade, after the upgrade, after a candidate restart, and after rollback. It stops both roles before switching images, checks the candidate's worker handles a queued housekeeping task, and verifies that the migration history retains the scheduler migration on rollback. It removes only the containers, volumes and network created for this run.
+
+This test covers image rollback on synthetic data. Backup recovery and managed deployment need separate verification.
+
+### T007 rehearsal evidence · 2027-01-01
+
+Built both images from the repository root with `docker build -f store/Dockerfile`. The destination host passed the smoke test above on an internal network with MySQL 8.4.13 and no published ports. The baseline was `13a2724` and the candidate was `9cfc7e3`. The earlier image could read the upgraded schema after rollback. A separate manual rehearsal restored the 92 baseline tables into a second disposable schema, checked the fixture and asset backup, and confirmed that checkout was blocked on the candidate. The search job and manually triggered housekeeping job stayed pending with the worker stopped. Both completed in one attempt and stayed complete across restart.
+
+The dedicated managed MySQL service passed a separate migration check over private service DNS. Both migrations applied to the empty application schema (93 tables), and a rerun reported no pending migrations. The migration and runtime accounts had nine and four schema privileges respectively. Both were locked after verification. No seed or fixture was written to that service.
+
+**T007 remains open.** Configure the managed application's Dockerfile path (`store/Dockerfile`) and build context (`.`), persistent assets and private access. Provision fresh deployment secrets and unlock only the role in use. Seed once with the runtime role, then verify both supervised processes, restart and rollback under Dokploy. Review the existing bootstrap account's system-schema grants before launch. Keep WordPress authoritative.
+
 ## Fresh local preview
 
 Create store/.env from store/.env.example with different random secrets (at least 32 bytes each). Keep the file private. The snapshot and database are ignored by git. Do not initialize an existing database: `init` uses TypeORM synchronization **before** the seed checks for existing data, not versioned migrations.
