@@ -11,8 +11,17 @@ class FilsStrategy extends v.DefaultMoneyStrategy {
     precision = 3;
 }
 
-function createConfig(env, mode) {
+const privateOrderGuard = {
+    onTransitionStart(_from, to) {
+        if (to === 'ArrangingPayment') return 'Checkout is disabled in private rehearsal';
+    },
+};
+
+function createConfig(env, mode = 'server') {
     const database = resolveDatabase(env, mode);
+    const privateMySql = database.type === 'mysql';
+    // One-shot seed and import use bootstrapWorker too, but must never poll scheduler triggers.
+    const withScheduler = privateMySql && ['server', 'worker', 'migrate'].includes(mode);
     if (!env.ADMIN_PASSWORD || !env.COOKIE_SECRET)
         throw Error('Missing store secrets');
     return {
@@ -42,6 +51,8 @@ function createConfig(env, mode) {
         dbConnectionOptions: connectionOptions(database),
         entityOptions: { moneyStrategy: new FilsStrategy() },
         paymentOptions: { paymentMethodHandlers: [] },
+        ...(privateMySql && { orderOptions: { process: [privateOrderGuard, v.defaultOrderProcess] } }),
+        ...(withScheduler && { schedulerOptions: { runTasksInWorkerOnly: true } }),
         customFields: {
             Product: [
                 { name: 'wooId', type: 'int', unique: true },
@@ -58,6 +69,7 @@ function createConfig(env, mode) {
             }),
             v.DefaultJobQueuePlugin.init({ useDatabaseForBuffer: true }),
             v.DefaultSearchPlugin.init({}),
+            ...(withScheduler ? [v.DefaultSchedulerPlugin.init()] : []),
         ],
     };
 }
@@ -81,7 +93,8 @@ async function run(mode, env) {
     const config = createConfig(env, mode);
     if (mode === 'migrate') {
         const { MySqlBaseline1798822470238 } = require('./migrations/1798822470238-MySqlBaseline');
-        config.dbConnectionOptions.migrations = [MySqlBaseline1798822470238];
+        const { MySqlScheduler1798822470239 } = require('./migrations/1798822470239-MySqlScheduler');
+        config.dbConnectionOptions.migrations = [MySqlBaseline1798822470238, MySqlScheduler1798822470239];
         config.dbConnectionOptions.logging = false;
         // Vendure's default logger reports applied migrations before it checks for drift.
         process.env.VENDURE_RUNNING_IN_CLI = 'true';

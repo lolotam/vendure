@@ -192,11 +192,34 @@ test('standalone Kuwait seed preserves a prepared SQLite schema and KWD fils sur
 });
 
 const mysqlPort = process.env.XSP_TEST_MYSQL_PORT;
-
-test('disposable MySQL migrates, seeds, restarts and processes one search job with scoped grants', {
+const mysqlTestOptions = {
     skip: !mysqlPort && 'requires the dedicated MySQL 8.4 fixture',
     timeout: 120_000,
-}, async (t) => {
+};
+const baselineMigration = 'MySqlBaseline1798822470238';
+const schedulerMigration = 'MySqlScheduler1798822470239';
+const migrationHistory = 'SELECT id, timestamp, name FROM migrations ORDER BY id';
+
+test('only MySQL enables the scheduler plugin, with execution restricted to the worker runtime', () => {
+    const { createConfig } = require('../index');
+    const { DefaultSchedulerPlugin } = require('@vendure/core');
+    const remote = { ...env, DB_HOST: '127.0.0.1', DB_PORT: '12345', DB_NAME: 'fixture', DB_USERNAME: 'fixture', DB_PASSWORD: 'fixture' };
+    for (const settings of [env, { ...remote, DB_TYPE: 'postgres' }]) {
+        for (const mode of ['server', 'worker']) {
+            assert.ok(!createConfig(settings, mode).plugins.includes(DefaultSchedulerPlugin));
+        }
+    }
+    for (const mode of ['server', 'worker', 'migrate', 'seed', 'import']) {
+        const config = createConfig({ ...remote, DB_TYPE: 'mysql' }, mode);
+        assert.equal(config.plugins.includes(DefaultSchedulerPlugin), ['server', 'worker', 'migrate'].includes(mode), mode);
+        assert.equal(config.dbConnectionOptions.synchronize, false);
+        if (mode === 'server' || mode === 'worker') {
+            assert.equal(config.schedulerOptions.runTasksInWorkerOnly, true);
+        }
+    }
+});
+
+async function mysqlFixture(t) {
     assert.match(mysqlPort, /^\d{1,5}$/);
     assert.ok(+mysqlPort >= 1024 && +mysqlPort <= 65535 && +mysqlPort !== 3306);
     const { cwd, run } = workspace(t);
@@ -219,17 +242,13 @@ test('disposable MySQL migrates, seeds, restarts and processes one search job wi
 
     const suffix = randomBytes(8).toString('hex');
     const schema = `xspstore${suffix}`;
-    const outside = `xspoutside${suffix}`;
     const runtimeUser = `xspapp${suffix}`;
     const migrationUser = `xspddl${suffix}`;
     const runtimePassword = randomBytes(24).toString('hex');
     const migrationPassword = randomBytes(24).toString('hex');
     const accounts = [runtimeUser, migrationUser].map(user => `'${user}'@'%'`);
-    for (const name of [schema, outside]) {
-        await root.query(`CREATE DATABASE \`${name}\` CHARACTER SET utf8mb4`);
-        cleanup.push(() => root.query(`DROP DATABASE \`${name}\``));
-    }
-    await root.query(`CREATE TABLE \`${outside}\`.sentinel (id INT PRIMARY KEY)`);
+    await root.query(`CREATE DATABASE \`${schema}\` CHARACTER SET utf8mb4`);
+    cleanup.push(() => root.query(`DROP DATABASE \`${schema}\``));
     for (const [i, password] of [runtimePassword, migrationPassword].entries()) {
         await root.query(`CREATE USER ${accounts[i]} IDENTIFIED BY ?`, [password]);
         cleanup.push(() => root.query(`DROP USER ${accounts[i]}`));
@@ -244,19 +263,81 @@ test('disposable MySQL migrates, seeds, restarts and processes one search job wi
     };
     const migrationEnv = { ...runtimeEnv, DB_USERNAME: migrationUser, DB_PASSWORD: migrationPassword };
     const command = (mode, settings = runtimeEnv, expectedFailure) => run([entry, mode], expectedFailure, settings);
-    const script = source => run(['-e', `${setup}\n${source}`], undefined, runtimeEnv);
+    const script = (source, settings = runtimeEnv) => run(['-e', `${setup}\n${source}`], undefined, settings);
     const runtime = await mysql.createConnection({
         host, port: +mysqlPort, user: runtimeUser, password: runtimePassword, database: schema,
     });
     cleanup.push(() => runtime.end());
     const read = async sql => (await runtime.query(sql))[0];
+    const connectMigrator = () => mysql.createConnection({
+        host, port: +mysqlPort, user: migrationUser, password: migrationPassword, database: schema,
+    });
+    return { cwd, schema, suffix, root, cleanup, runtimeEnv, migrationEnv, command, script, read, connectMigrator };
+}
+
+const mysqlListingName = 'منتج كويتي تجريبي 🧪';
+
+function writeMysqlCatalog(cwd) {
+    fs.writeFileSync(path.join(cwd, 'data/woo.json'), JSON.stringify([{
+        id: 7001, name: mysqlListingName, sku: 'FIXTURE-7001', description: 'وصف تجريبي',
+        prices: { currency_code: 'KWD', currency_minor_unit: 3, price: '12345' },
+        images: [], categories: [], type: 'simple', is_in_stock: true, is_purchasable: true,
+    }]));
+}
+
+async function assertMysqlKuwait(read) {
+    assert.deepEqual(await read('SELECT code, enabled FROM region'), [{ code: 'KW', enabled: 1 }]);
+    assert.deepEqual(await read(`SELECT c.defaultCurrencyCode, c.availableCurrencyCodes, tax.name AS tax, ship.name AS shipping
+        FROM channel c JOIN zone tax ON c.defaultTaxZoneId = tax.id JOIN zone ship ON c.defaultShippingZoneId = ship.id`), [
+        { defaultCurrencyCode: 'KWD', availableCurrencyCodes: 'KWD', tax: 'Kuwait', shipping: 'Kuwait' },
+    ]);
+}
+
+function assertNoPendingMysqlMigrations(command, migrationEnv) {
+    const rerun = command('migrate', migrationEnv);
+    assert.match(rerun, /No pending migrations/);
+    assert.doesNotMatch(rerun, /schema does not match|Successfully ran migration/i);
+}
+
+test('disposable MySQL migrates, seeds, serves health and runs one search job and scheduled task with scoped grants', mysqlTestOptions, async (t) => {
+    const { cwd, schema, suffix, root, cleanup, runtimeEnv, migrationEnv, command, script, read, connectMigrator } = await mysqlFixture(t);
+    const outside = `xspoutside${suffix}`;
+    await root.query(`CREATE DATABASE \`${outside}\` CHARACTER SET utf8mb4`);
+    cleanup.push(() => root.query(`DROP DATABASE \`${outside}\``));
+    await root.query(`CREATE TABLE \`${outside}\`.sentinel (id INT PRIMARY KEY)`);
+
+    const schedulerProbe = `
+        const { setTimeout: delay } = require('node:timers/promises');
+        const probeId = 'staging-scheduler-probe';
+        let executions = 0;
+        function probeConfig(mode) {
+            const config = createConfig(process.env, mode);
+            v.DefaultSchedulerPlugin.init({ manualTriggerCheckInterval: 100 });
+            config.schedulerOptions.tasks = [new v.ScheduledTask({
+                id: probeId,
+                // Keep cron delivery outside the manual-trigger test window, even at an hour boundary.
+                schedule: '0 ' + ((new Date().getUTCHours() + 12) % 24) + ' * * *',
+                timezone: 'UTC',
+                timeout: 1000,
+                execute: async ({ injector }) => ({
+                    worker: injector.get(v.ProcessContext).isWorker,
+                    executions: ++executions,
+                }),
+            })];
+            return config;
+        }
+        async function probeStatus(app) {
+            const task = (await app.get(v.SchedulerService).getTaskList()).find(item => item.id === probeId);
+            assert.ok(task, 'Scheduler probe was not registered');
+            return task;
+        }
+    `;
     assert.deepEqual(await read('SHOW TABLES'), []);
     command('seed', runtimeEnv, /DB schema|doesn't exist/);
     assert.deepEqual(await read('SHOW TABLES'), []);
     command('migrate', migrationEnv);
-    const history = await read('SELECT id, timestamp, name FROM migrations');
-    assert.equal(history.length, 1);
-    assert.match(history[0].name, /^MySqlBaseline\d{13}$/);
+    const history = await read(migrationHistory);
+    assert.deepEqual(history.map(row => row.name), [baselineMigration, schedulerMigration]);
     assert.deepEqual(await read('SELECT code FROM region'), []);
     assert.deepEqual(await read('SELECT id FROM channel'), []);
     const schemaSql = async () => {
@@ -267,10 +348,8 @@ test('disposable MySQL migrates, seeds, restarts and processes one search job wi
         }));
     };
     const baseline = await schemaSql();
-    const rerun = command('migrate', migrationEnv);
-    assert.match(rerun, /No pending migrations/);
-    assert.doesNotMatch(rerun, /schema does not match/i);
-    assert.deepEqual(await read('SELECT id, timestamp, name FROM migrations'), history);
+    assertNoPendingMysqlMigrations(command, migrationEnv);
+    assert.deepEqual(await read(migrationHistory), history);
     assert.deepEqual(await schemaSql(), baseline);
 
     const denied = { code: 'ER_TABLEACCESS_DENIED_ERROR' };
@@ -278,38 +357,31 @@ test('disposable MySQL migrates, seeds, restarts and processes one search job wi
     await assert.rejects(read('ALTER TABLE product ADD COLUMN ddl_denied INT'), denied);
     await assert.rejects(read(`SELECT id FROM \`${outside}\`.sentinel`), denied);
     await assert.rejects(read(`INSERT INTO \`${outside}\`.sentinel VALUES (1)`), denied);
-    const migrator = await mysql.createConnection({
-        host, port: +mysqlPort, user: migrationUser, password: migrationPassword, database: schema,
-    });
+    const migrator = await connectMigrator();
     cleanup.push(() => migrator.end());
     await assert.rejects(migrator.query(`SELECT id FROM \`${outside}\`.sentinel`), denied);
     await assert.rejects(migrator.query(`ALTER TABLE \`${outside}\`.sentinel ADD COLUMN ddl_denied INT`), denied);
     command('seed');
-    assert.deepEqual(await read('SELECT code, enabled FROM region'), [{ code: 'KW', enabled: 1 }]);
-    assert.deepEqual(await read(`SELECT c.defaultCurrencyCode, c.availableCurrencyCodes, tax.name AS tax, ship.name AS shipping
-        FROM channel c JOIN zone tax ON c.defaultTaxZoneId = tax.id JOIN zone ship ON c.defaultShippingZoneId = ship.id`), [
-        { defaultCurrencyCode: 'KWD', availableCurrencyCodes: 'KWD', tax: 'Kuwait', shipping: 'Kuwait' },
-    ]);
+    await assertMysqlKuwait(read);
     command('seed', runtimeEnv, /Only seed a fresh database/);
 
-    const name = 'منتج كويتي تجريبي 🧪';
-    fs.writeFileSync(path.join(cwd, 'data/woo.json'), JSON.stringify([{
-        id: 7001, name, sku: 'FIXTURE-7001', description: 'وصف تجريبي',
-        prices: { currency_code: 'KWD', currency_minor_unit: 3, price: '12345' },
-        images: [], categories: [], type: 'simple', is_in_stock: true, is_purchasable: true,
-    }]));
+    writeMysqlCatalog(cwd);
     command('import');
     assert.deepEqual(await read('SELECT id FROM job_record'), []);
     assert.deepEqual(await read('SELECT id FROM product_variant'), [{ id: 1 }]);
 
     function shop(enqueue) {
-        script(`(async () => {
-            const config = createConfig(process.env, 'server');
+        script(`${schedulerProbe}
+        (async () => {
+            const config = ${enqueue} ? probeConfig('server') : createConfig(process.env, 'server');
             config.apiOptions.hostname = '127.0.0.1';
             config.apiOptions.port = 0;
             const app = await v.bootstrap(config);
             try {
                 const base = await app.getUrl();
+                const health = await fetch(base + '/health', { signal: AbortSignal.timeout(5000) });
+                assert.equal(health.status, 200);
+                assert.deepEqual(await health.json(), { status: 'ok' });
                 async function post(api, query, cookie, variables) {
                     const response = await fetch(base + '/' + api, {
                         method: 'POST', headers: { 'Content-Type': 'application/json', ...(cookie ? { Cookie: cookie } : {}) },
@@ -322,7 +394,7 @@ test('disposable MySQL migrates, seeds, restarts and processes one search job wi
                 }
                 const { data } = await post('shop-api', '{ product(slug: "woo-7001") { name description variants { sku currencyCode price priceWithTax } } }');
                 assert.deepEqual(data.product, {
-                    name: ${JSON.stringify(name)}, description: 'وصف تجريبي',
+                    name: ${JSON.stringify(mysqlListingName)}, description: 'وصف تجريبي',
                     variants: [{ sku: 'FIXTURE-7001', currencyCode: 'KWD', price: 12345, priceWithTax: 12345 }],
                 });
                 if (${enqueue}) {
@@ -331,6 +403,16 @@ test('disposable MySQL migrates, seeds, restarts and processes one search job wi
                     assert.equal(login.data.login.__typename, 'CurrentUser');
                     const job = await post('admin-api', 'mutation { reindex { id state queueName } }', login.cookies);
                     assert.deepEqual(job.data.reindex, { id: '1', state: 'PENDING', queueName: 'update-search-index' });
+                    const draft = await post('admin-api', 'mutation { createDraftOrder { id } }', login.cookies);
+                    const checkout = await post('admin-api', 'mutation($id: ID!) { transitionOrderToState(id: $id, state: "ArrangingPayment") { __typename ... on OrderStateTransitionError { transitionError } } }',
+                        login.cookies, { id: draft.data.createDraftOrder.id });
+                    assert.deepEqual(checkout.data.transitionOrderToState, {
+                        __typename: 'OrderStateTransitionError', transitionError: 'Checkout is disabled in private rehearsal',
+                    });
+                    assert.deepEqual(await app.get(v.SchedulerService).runTask(probeId), { success: true });
+                    await delay(750);
+                    assert.equal(executions, 0, 'API must not execute a scheduler task');
+                    assert.equal((await probeStatus(app)).lastExecutedAt, null);
                 }
             } finally {
                 await app.close();
@@ -341,28 +423,36 @@ test('disposable MySQL migrates, seeds, restarts and processes one search job wi
     shop(true);
     const jobs = () => read('SELECT id, queueName, state, attempts FROM job_record');
     assert.deepEqual(await jobs(), [{ id: 1, queueName: 'update-search-index', state: 'PENDING', attempts: 0 }]);
-    script(`(async () => {
-        const worker = await v.bootstrapWorker(createConfig(process.env, 'worker'));
+    script(`${schedulerProbe}
+    (async () => {
+        const worker = await v.bootstrapWorker(probeConfig('worker'));
         try {
             await worker.startJobQueue();
             const db = worker.app.get(v.TransactionalConnection).rawConnection;
             const deadline = Date.now() + 15000;
+            let job;
+            let probe;
             while (Date.now() < deadline) {
-                const [job] = await db.query('SELECT state, error FROM job_record WHERE id = 1');
-                if (job.state === 'COMPLETED') return;
+                [job] = await db.query('SELECT state, error FROM job_record WHERE id = 1');
                 assert.notEqual(job.state, 'FAILED', job.error);
-                await new Promise(resolve => setTimeout(resolve, 100));
+                probe = await probeStatus(worker.app);
+                if (job.state === 'COMPLETED' && probe.lastExecutedAt) break;
+                await delay(100);
             }
-            assert.fail('Search index job did not complete');
+            assert.equal(job?.state, 'COMPLETED', 'Search index job did not complete');
+            assert.ok(probe?.lastExecutedAt, 'Scheduler probe did not complete');
+            assert.deepEqual(probe.lastResult, { worker: true, executions: 1 });
+            await delay(350);
+            assert.equal(executions, 1, 'Worker must execute the trigger only once');
         } finally {
             await worker.app.close();
         }
     })().catch(error => { console.error(error); process.exit(1); });`);
     assert.deepEqual(await jobs(), [{ id: 1, queueName: 'update-search-index', state: 'COMPLETED', attempts: 1 }]);
-    assert.deepEqual(await read('SELECT sku, productName FROM search_index_item'), [{ sku: 'FIXTURE-7001', productName: name }]);
+    assert.deepEqual(await read('SELECT sku, productName FROM search_index_item'), [{ sku: 'FIXTURE-7001', productName: mysqlListingName }]);
     shop(false);
     assert.deepEqual(await schemaSql(), baseline);
-    assert.deepEqual(await read('SELECT id, timestamp, name FROM migrations'), history);
+    assert.deepEqual(await read(migrationHistory), history);
 
     await root.query(`ALTER TABLE \`${schema}\`.product ADD COLUMN staging_schema_drift INT`);
     const drifted = await schemaSql();
@@ -371,16 +461,73 @@ test('disposable MySQL migrates, seeds, restarts and processes one search job wi
     assert.match(drift, /staging_schema_drift/);
     assert.doesNotMatch(drift, /No pending migrations|Successfully ran migration/i);
     assert.deepEqual(await schemaSql(), drifted);
-    assert.deepEqual(await read('SELECT id, timestamp, name FROM migrations'), history);
+    assert.deepEqual(await read(migrationHistory), history);
 
     await migrator.query('RENAME TABLE product TO staging_missing_product');
     const missingProductSchema = await schemaSql();
     const preservedProducts = await read('SELECT * FROM staging_missing_product');
     assert.equal(preservedProducts.length, 1);
-    assert.deepEqual(await read('SELECT id, timestamp, name FROM migrations'), history);
+    assert.deepEqual(await read(migrationHistory), history);
     const missingProduct = command('migrate', migrationEnv, /missing required base table: product/i);
     assert.doesNotMatch(missingProduct, /No pending migrations|Successfully ran migration/i);
     assert.deepEqual(await schemaSql(), missingProductSchema);
     assert.deepEqual(await read('SELECT * FROM staging_missing_product'), preservedProducts);
-    assert.deepEqual(await read('SELECT id, timestamp, name FROM migrations'), history);
+    assert.deepEqual(await read(migrationHistory), history);
+});
+
+test('disposable MySQL upgrades a seeded baseline by applying only the scheduler migration', mysqlTestOptions, async (t) => {
+    const { cwd, migrationEnv, command, script, read } = await mysqlFixture(t);
+    assert.deepEqual(await read('SHOW TABLES'), []);
+    const baselinePath = require.resolve('../migrations/1798822470238-MySqlBaseline');
+    script(`
+        const { ${baselineMigration} } = require(${JSON.stringify(baselinePath)});
+        (async () => {
+            const config = createConfig(process.env, 'seed');
+            config.dbConnectionOptions.migrations = [${baselineMigration}];
+            const applied = await v.runMigrations(config, {
+                onDiagnostic: diagnostic => assert.fail(diagnostic.lines.join('\\n')),
+            });
+            assert.deepEqual(applied, [${JSON.stringify(baselineMigration)}]);
+        })().catch(error => { console.error(error); process.exitCode = 1; });
+    `, migrationEnv);
+
+    const tables = async () => (await read('SHOW TABLES')).map(row => Object.values(row)[0]).sort();
+    const baselineTables = await tables();
+    assert.ok(!baselineTables.includes('scheduled_task_record'));
+    const history = await read(migrationHistory);
+    assert.deepEqual(history.map(row => row.name), [baselineMigration]);
+
+    command('seed');
+    await assertMysqlKuwait(read);
+    writeMysqlCatalog(cwd);
+    command('import');
+    assert.deepEqual(await read(`SELECT v.sku, p.currencyCode, p.price FROM product_variant v
+        JOIN product_variant_price p ON p.variantId = v.id`), [
+        { sku: 'FIXTURE-7001', currencyCode: 'KWD', price: 12345 },
+    ]);
+    const data = () => Promise.all([
+        'channel', 'region', 'zone', 'tax_category', 'tax_rate',
+        'product', 'product_translation', 'product_variant', 'product_variant_price',
+    ].map(table => read(`SELECT * FROM ${table} ORDER BY id`)));
+    const seededData = await data();
+
+    const upgrade = command('migrate', migrationEnv);
+    assert.deepEqual(upgrade.match(/^Successfully ran migration: .*$/gm), [
+        `Successfully ran migration: ${schedulerMigration}`,
+    ]);
+    assert.doesNotMatch(upgrade, /No pending migrations|schema does not match/i);
+    const upgradedHistory = await read(migrationHistory);
+    assert.deepEqual(upgradedHistory.map(row => row.name), [baselineMigration, schedulerMigration]);
+    assert.deepEqual(upgradedHistory.slice(0, 1), history);
+
+    async function assertUpgradedDatabase() {
+        assert.deepEqual(await tables(), [...baselineTables, 'scheduled_task_record'].sort());
+        assert.deepEqual(await read('SELECT id FROM scheduled_task_record'), []);
+        assert.deepEqual(await data(), seededData);
+        await assertMysqlKuwait(read);
+    }
+    await assertUpgradedDatabase();
+    assertNoPendingMysqlMigrations(command, migrationEnv);
+    assert.deepEqual(await read(migrationHistory), upgradedHistory);
+    await assertUpgradedDatabase();
 });
