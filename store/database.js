@@ -3,7 +3,7 @@
 const DEFAULT_SQLITE_DATABASE = 'data/preview.sqlite';
 const DISPOSABLE_POSTGRES_INIT_FLAG = 'ALLOW_DISPOSABLE_POSTGRES_INIT';
 
-const MODES = new Set(['server', 'worker', 'import', 'init']);
+const MODES = new Set(['server', 'worker', 'import', 'init', 'seed']);
 const REMOTE_FIELDS = ['DB_HOST', 'DB_PORT', 'DB_NAME', 'DB_USERNAME', 'DB_PASSWORD'];
 
 const RESERVED_DATABASES = {

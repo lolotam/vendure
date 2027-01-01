@@ -32,6 +32,8 @@ jobs:
                   node-version: '24.x'
             - name: Install store dependencies
               run: npm ci --prefix store --ignore-scripts
+            - name: Build native SQLite binding for isolated staging tests
+              run: npm --prefix store rebuild better-sqlite3
             - name: Run store tests
               run: npm --prefix store test
     storefront-syntax:

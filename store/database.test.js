@@ -31,14 +31,14 @@ const mysqlEnv = {
     DB_USERNAME: 'store_runtime',
     DB_PASSWORD: 'dummy-db-secret',
 };
-const runtimeModes = ['server', 'worker', 'import'];
+const nonSyncModes = ['server', 'worker', 'import', 'seed'];
 
 test('existing preview env without DB_TYPE selects local SQLite and is ignored by remote drivers', () => {
     const settings = resolveDatabase(previewEnv, 'server');
     assert.equal(settings.type, 'sqlite');
     assert.equal(settings.database, DEFAULT_SQLITE_DATABASE);
     assert.equal(settings.synchronize, false);
-    for (const mode of runtimeModes) {
+    for (const mode of nonSyncModes) {
         const options = connectionOptions(resolveDatabase(previewEnv, mode));
         assert.deepEqual(options, {
             type: 'better-sqlite3',
@@ -239,7 +239,7 @@ test('MySQL rejects reserved system schemas and unsafe names', () => {
     }
 });
 
-test('runtime modes never enable synchronization for any driver', () => {
+test('seed and runtime modes never enable synchronization for any driver', () => {
     const envs = [
         previewEnv,
         { ...previewEnv, DB_TYPE: 'sqlite' },
@@ -251,7 +251,7 @@ test('runtime modes never enable synchronization for any driver', () => {
         },
     ];
     for (const env of envs) {
-        for (const mode of runtimeModes) {
+        for (const mode of nonSyncModes) {
             const settings = resolveDatabase(env, mode);
             assert.equal(settings.synchronize, false, `${settings.type} ${mode}`);
             assert.equal(

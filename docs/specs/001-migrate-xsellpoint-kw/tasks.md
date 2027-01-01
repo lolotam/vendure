@@ -9,7 +9,7 @@ US1–US8 correspond to S1–S8 in [spec.md](spec.md). Paths start at the reposi
 - [X] T003 Implement explicit MySQL, PostgreSQL and local SQLite settings in `store/database.js` and `store/index.js`; pin mysql2 in `store/package.json` and `store/package-lock.json`.
 - [X] T004 Update `compose.store.yml`, `store/.env.example` and `store/README.md` for explicit database types and separate fresh bootstrap from runtime.
 - [X] T005 Add isolated pull request checks in `.github/workflows/xsellpoint.yml` for store tests, storefront syntax and container build.
-- [ ] T006 Add clean MySQL bootstrap, restart, job and schema isolation tests in `store/test/staging.test.js`, then reviewed migrations in `store/migrations/` and an independent Kuwait seed in `store/seed.js`.
+- [ ] T006 (Partial: independent Kuwait seed and SQLite rollback/restart tests verified; MySQL gates below remain open.) Add clean MySQL bootstrap, restart, job and schema isolation tests in `store/test/staging.test.js`, then reviewed migrations in `store/migrations/` and an independent Kuwait seed in `store/seed.js`.
 - [ ] T007 Verify private deployment, scoped database grants, worker, scheduler and rollback using `store/Dockerfile` and record redacted results in `store/README.md`.
 
 ## Phase 2 — Source recovery and US1 (P0)

@@ -15,17 +15,19 @@ Use the repo root for all commands. The upstream monorepo's docker-compose.yml i
 
 Any `DB_TYPE` other than the three above, or any remote field set without `DB_TYPE`, is rejected. Pass `POSTGRES_PASSWORD` and the secrets in the local `.env` only; remote settings belong in deployment secrets.
 
-**Runtime never synchronizes the schema.** `server`, `worker` and `import` always run with `synchronize: false` for every driver. Remote schema changes must go through reviewed, versioned migrations.
+**Runtime and the standalone seed never synchronize the schema.** `server`, `worker`, `import` and `seed` always run with `synchronize: false` for every driver. Remote schema changes must go through reviewed, versioned migrations.
 
-**`init` is a fresh-bootstrap path, not a runtime command.**
+**`npm --prefix store run seed` is for an already migrated, fresh schema.** Run it once, before importing the catalog or starting runtime services. It sets the default channel to KWD only and creates the Kuwait country, tax and shipping zone, and zero-rated Standard tax. It does not configure shipping or payment methods, import products, or apply schema changes. An already seeded database is rejected. Reviewed MySQL migrations are not included yet.
 
-- Local SQLite: `init` enables TypeORM synchronization and refuses a database that already has countries.
+**`init` is a disposable preview command.** It synchronizes the preview schema, then runs the same Kuwait seed.
+
+- Local SQLite: use a fresh, disposable database only.
 - PostgreSQL: `init` is accepted only when `ALLOW_DISPOSABLE_POSTGRES_INIT=true`, `NODE_ENV` is not `production`, and `DB_HOST` is the Compose service name `db` or a loopback address (`127.0.0.1`, `localhost`, `::1`). This is intended only for the fresh disposable Compose database below. Do not run it against any shared or production database.
-- MySQL: `init` is prohibited until reviewed migrations are available.
+- MySQL: `init` is prohibited; use reviewed migrations followed by `seed` instead.
 
 ## Fresh local preview
 
-Create store/.env from store/.env.example with different random secrets (at least 32 bytes each). Keep the file private. The snapshot and database are ignored by git. Do not initialize an existing database: `init` uses TypeORM synchronization **before** checking countries, not versioned migrations.
+Create store/.env from store/.env.example with different random secrets (at least 32 bytes each). Keep the file private. The snapshot and database are ignored by git. Do not initialize an existing database: `init` uses TypeORM synchronization **before** the seed checks for existing data, not versioned migrations.
 
 ```sh
 npm ci --prefix store
