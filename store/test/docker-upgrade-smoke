@@ -1,0 +1,225 @@
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const { randomUUID } = require('node:crypto');
+const { mkdtempSync, rmdirSync } = require('node:fs');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
+
+const assetDir = '/app/store/data/assets';
+const asset = '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>';
+const listing = {
+    id: 7001, name: 'منتج كويتي تجريبي 🧪', description: 'وصف تجريبي', sku: 'FIXTURE-7001',
+    prices: { currency_code: 'KWD', currency_minor_unit: 3, price: '12345' },
+    images: [], categories: [], type: 'simple', is_in_stock: true, is_purchasable: true,
+};
+const baselineHistory = '1\t1798822470238\tMySqlBaseline1798822470238';
+const upgradedHistory = `${baselineHistory}\n2\t1798822470239\tMySqlScheduler1798822470239`;
+const passwords = { root: 'smoke-only-root', runtime: 'smoke-only-runtime', migrator: 'smoke-only-migrator' };
+const adminPassword = 'smoke-only-admin-password';
+
+// Runs inside the API container, so probes need no host ports or additional image.
+async function probe(listing, asset, schedule) {
+    const assert = require('node:assert/strict');
+    const request = (path, options) => fetch(`http://127.0.0.1:3000/${path}`, {
+        ...options, signal: AbortSignal.timeout(5000),
+    });
+    const health = await request('health');
+    assert.equal(health.status, 200);
+    assert.deepEqual(await health.json(), { status: 'ok' });
+    async function graphql(api, query, variables, cookie) {
+        const response = await request(api, {
+            method: 'POST', headers: { 'Content-Type': 'application/json', ...(cookie && { Cookie: cookie }) },
+            body: JSON.stringify({ query, variables }),
+        });
+        assert.equal(response.status, 200);
+        const body = await response.json();
+        assert.equal(body.errors, undefined, JSON.stringify(body));
+        return { data: body.data, cookie: response.headers.getSetCookie().map(c => c.split(';')[0]).join('; ') };
+    }
+    const shop = await graphql('shop-api', `{
+        activeChannel { defaultCurrencyCode availableCurrencyCodes }
+        product(slug: "woo-${listing.id}") { name description variants { sku currencyCode price priceWithTax } }
+    }`);
+    assert.deepEqual(shop.data, {
+        activeChannel: { defaultCurrencyCode: 'KWD', availableCurrencyCodes: ['KWD'] },
+        product: {
+            name: listing.name, description: listing.description,
+            variants: [{ sku: listing.sku, currencyCode: 'KWD', price: 12345, priceWithTax: 12345 }],
+        },
+    });
+    const media = await request('assets/smoke.svg');
+    assert.equal(media.status, 200);
+    assert.equal(await media.text(), asset);
+
+    const login = await graphql('admin-api', 'mutation($password: String!) { login(username: "admin", password: $password) { __typename } }',
+        { password: process.env.ADMIN_PASSWORD });
+    assert.equal(login.data.login.__typename, 'CurrentUser');
+    const admin = query => graphql('admin-api', query, undefined, login.cookie).then(response => response.data);
+    const { reindex } = await admin('mutation { reindex { id state queueName } }');
+    assert.match(reindex.id, /^\d+$/);
+    assert.equal(reindex.state, 'PENDING');
+    assert.equal(reindex.queueName, 'update-search-index');
+    if (schedule) {
+        const result = await admin('mutation { runScheduledTask(id: "clean-sessions") { success } }');
+        assert.equal(result.runScheduledTask.success, true);
+    }
+    console.log(reindex.id);
+}
+
+const cleanup = [];
+process.on('exit', () => {
+    for (const action of cleanup.reverse()) {
+        try { action(); } catch (error) {
+            console.error(`Cleanup failed: ${error.message}`);
+            process.exitCode = 1;
+        }
+    }
+});
+process.once('SIGINT', () => process.exit(130));
+process.once('SIGTERM', () => process.exit(143));
+
+let dockerConfig;
+function docker(args, { input, failure } = {}) {
+    const result = spawnSync('docker', ['--config', dockerConfig, '--host', 'unix:///var/run/docker.sock', ...args], {
+        env: { PATH: process.env.PATH }, input, encoding: 'utf8', timeout: 180_000,
+    });
+    if (result.error) throw result.error;
+    if (failure) {
+        assert.equal(result.status, 1, result.stderr);
+        assert.match(result.stderr, failure);
+    } else if (result.status !== 0) {
+        throw Error(`docker ${args[0]} failed: ${result.stderr || result.stdout || result.signal}`);
+    }
+    return result.stdout.trim();
+}
+
+async function waitFor(label, check) {
+    const deadline = Date.now() + 90_000;
+    let last;
+    do {
+        try { if (check()) return; } catch (error) { last = error; }
+        await delay(1000);
+    } while (Date.now() < deadline);
+    throw Error(`Timed out waiting for ${label}${last ? `: ${last.message}` : ''}`);
+}
+
+async function main(images) {
+    if (images.length !== 2) throw Error('Usage: node store/test/docker-upgrade-smoke BASELINE_IMAGE CANDIDATE_IMAGE');
+    dockerConfig = mkdtempSync(join(tmpdir(), 'xsp-smoke-docker-'));
+    cleanup.push(() => rmdirSync(dockerConfig));
+    const localImage = ref => docker(['image', 'inspect', '--format', '{{.Id}}', '--', ref]);
+    const [baseline, candidate] = images.map(localImage);
+    assert.notEqual(baseline, candidate, 'Supply two distinct local store images');
+    const mysqlImage = localImage('mysql:8.4');
+    const name = `xsp-smoke-${randomUUID()}`;
+    const network = docker(['network', 'create', '--internal', name]);
+    cleanup.push(() => docker(['network', 'rm', network]));
+    function create(image, options, ...command) {
+        const id = docker(['create', '--pull=never', '--network', network, ...options, image, ...command]);
+        cleanup.push(() => docker(['rm', '-fv', id]));
+        return id;
+    }
+    const db = create(mysqlImage, ['--network-alias', 'db', '-e', 'MYSQL_ROOT_HOST=localhost',
+        '-e', `MYSQL_ROOT_PASSWORD=${passwords.root}`]);
+    docker(['start', db]);
+    function sql(user, input, failure) {
+        return docker(['exec', '-i', '-e', `MYSQL_PWD=${passwords[user]}`, db,
+            'mysql', '--default-character-set=utf8mb4', '-N', '-B', '-u', user,
+            ...(user === 'root' ? ['--protocol=SOCKET'] : ['--protocol=TCP', '-h127.0.0.1', 'smokestore'])],
+        { input, failure });
+    }
+    // The image's initialization server accepts socket connections before TCP is ready.
+    await waitFor('MySQL startup', () => sql('root', 'SELECT @@skip_networking;') === '0');
+    assert.match(sql('root', 'SELECT VERSION();'), /^8\.4\./);
+    sql('root', `
+        CREATE DATABASE smokestore CHARACTER SET utf8mb4;
+        CREATE DATABASE smokeoutside;
+        CREATE TABLE smokeoutside.sentinel (id INT);
+        CREATE USER 'runtime'@'%' IDENTIFIED BY '${passwords.runtime}';
+        CREATE USER 'migrator'@'%' IDENTIFIED BY '${passwords.migrator}';
+        GRANT SELECT, INSERT, UPDATE, DELETE ON smokestore.* TO 'runtime'@'%';
+        GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, INDEX, REFERENCES
+            ON smokestore.* TO 'migrator'@'%';
+    `);
+    for (const user of ['runtime', 'migrator']) {
+        sql(user, 'SELECT * FROM smokeoutside.sentinel;', /ERROR 1142 .*command denied/i);
+    }
+    sql('runtime', 'CREATE TABLE denied (id INT);', /ERROR 1142 .*command denied/i);
+
+    const app = (image, user, options, ...command) => create(image, [
+        ...options, ...Object.entries({ DB_TYPE: 'mysql', DB_HOST: 'db', DB_PORT: '3306', DB_NAME: 'smokestore',
+            DB_USERNAME: user, DB_PASSWORD: passwords[user], ADMIN_PASSWORD: adminPassword,
+            COOKIE_SECRET: 'smoke-only-cookie-secret-for-fixtures' }).flatMap(([key, value]) => ['-e', `${key}=${value}`]),
+    ], 'node', ...command);
+    const oneShot = (image, user, mode) => docker(['start', '-a', app(image, user, [], 'index.js', mode)]);
+    const history = expected => assert.equal(sql('runtime', 'SELECT id, timestamp, name FROM migrations ORDER BY id;'), expected);
+
+    console.log('Bootstrap baseline and write disposable fixtures');
+    oneShot(baseline, 'migrator', 'migrate');
+    history(baselineHistory);
+    oneShot(baseline, 'runtime', 'seed');
+    const fixture = app(baseline, 'runtime', ['--mount', `type=volume,target=${assetDir}`], '-e', `
+        const fs = require('node:fs');
+        fs.writeFileSync('data/woo.json', ${JSON.stringify(JSON.stringify([listing]))});
+        fs.writeFileSync('data/assets/smoke.svg', ${JSON.stringify(asset)});
+        const result = require('node:child_process').spawnSync(process.execPath, ['index.js', 'import'], { stdio: 'inherit' });
+        if (result.error) throw result.error;
+        process.exitCode = result.status ?? 1;
+    `);
+    docker(['start', '-a', fixture]);
+    // Keep the fixture container until cleanup: it owns the anonymous asset volume.
+    const mounts = JSON.parse(docker(['inspect', '--format', '{{json .Mounts}}', fixture]));
+    const volume = mounts.find(mount => mount.Destination === assetDir && mount.Type === 'volume')?.Name;
+    assert.ok(volume, 'Missing fixture asset volume');
+
+    const roles = image => Object.fromEntries(['server', 'worker'].map(role => [role,
+        app(image, 'runtime', ['--mount', `type=volume,source=${volume},target=${assetDir}`], 'index.js', role),
+    ]));
+    const stop = ({ server, worker }) => {
+        docker(['stop', worker, server]);
+        for (const id of [worker, server]) assert.equal(docker(['inspect', '--format', '{{.State.Running}}', id]), 'false');
+    };
+    async function verify({ server, worker }, expected, schedule = false) {
+        docker(['start', server]);
+        await waitFor('API liveness', () => docker(['exec', server, 'node', '-e', `
+            fetch('http://127.0.0.1:3000/health', { signal: AbortSignal.timeout(3000) })
+                .then(r => { process.exitCode = r.ok ? 0 : 1; }).catch(() => { process.exitCode = 1; });
+        `]) === '');
+        const id = docker(['exec', server, 'node', '-e', `(${probe})(${JSON.stringify(listing)}, ${JSON.stringify(asset)}, ${schedule})
+            .catch(error => { console.error(error); process.exitCode = 1; });`]);
+        assert.match(id, /^\d+$/);
+        const job = () => sql('runtime', `SELECT state, attempts FROM job_record WHERE id = ${id};`);
+        const task = fields => sql('runtime', `SELECT ${fields} FROM scheduled_task_record WHERE taskId = 'clean-sessions';`);
+        assert.equal(job(), 'PENDING\t0');
+        if (schedule) assert.equal(task('manuallyTriggeredAt IS NOT NULL'), '1');
+        docker(['start', worker]);
+        await waitFor('worker to complete the reindex job', () => job() === 'COMPLETED\t1');
+        if (schedule) await waitFor('worker to execute the scheduled task', () =>
+            task("manuallyTriggeredAt IS NULL, JSON_UNQUOTE(JSON_EXTRACT(lastResult, '$.result'))") === '1\tTriggered clean sessions job');
+        history(expected);
+    }
+
+    const old = roles(baseline);
+    await verify(old, baselineHistory);
+    stop(old);
+    console.log('Upgrade: apply only the scheduler migration');
+    oneShot(candidate, 'migrator', 'migrate');
+    history(upgradedHistory);
+    assert.match(oneShot(candidate, 'migrator', 'migrate'), /No pending migrations/);
+    history(upgradedHistory);
+    const next = roles(candidate);
+    await verify(next, upgradedHistory, true);
+    stop(next);
+    console.log('Restart candidate API and worker');
+    await verify(next, upgradedHistory);
+    stop(next);
+    console.log('Roll back both roles to the baseline on the upgraded schema');
+    await verify(roles(baseline), upgradedHistory);
+    console.log('PASS: baseline, upgrade, restart and image rollback');
+}
+
+main(process.argv.slice(2)).catch(error => {
+    console.error(error.message);
+    process.exitCode = 1;
+});
