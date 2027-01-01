@@ -1,14 +1,14 @@
 const assert = require('node:assert/strict');
-const rows = require('./data/woo.json');
+const { normalize } = require('./catalog');
 const query = `query Audit($skip:Int!) {
   products(options:{skip:$skip,take:100,sort:{wooId:ASC}}) {
     totalItems items { customFields { wooId imageUrl } variants { currencyCode priceWithTax } }
   }
 }`;
-async function verify() {
+async function verify(rows, fetchProducts = fetch) {
     const expected = new Map(rows.map((row) => [row.id, row]));
     for (let skip = 0; skip < rows.length; skip += 100) {
-        const response = await fetch('http://127.0.0.1:3000/shop-api', {
+        const response = await fetchProducts('http://127.0.0.1:3000/shop-api', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ query, variables: { skip } }),
@@ -23,7 +23,11 @@ async function verify() {
                 source,
                 `Duplicate or unexpected ID ${customFields.wooId}`,
             );
-            assert.equal(customFields.imageUrl, source.images[0].src);
+            assert.equal(
+                customFields.imageUrl,
+                normalize(source).customFields.imageUrl,
+                `Image URL mismatch for ${source.id}`,
+            );
             assert.equal(variants.length, 1);
             assert.equal(variants[0].currencyCode, 'KWD');
             assert.equal(
@@ -36,11 +40,18 @@ async function verify() {
         }
     }
     assert.equal(expected.size, 0);
-    console.log(
-        `Verified ${rows.length} IDs, primary image URLs and KWD prices via Shop API`,
-    );
 }
-verify().catch((error) => {
-    console.error(error);
-    process.exitCode = 1;
-});
+
+if (require.main === module) {
+    const rows = require('./data/woo.json');
+    verify(rows).then(() => {
+        console.log(
+            `Verified ${rows.length} IDs, primary image URLs and KWD prices via Shop API`,
+        );
+    }).catch((error) => {
+        console.error(error);
+        process.exitCode = 1;
+    });
+}
+
+module.exports = { verify };
