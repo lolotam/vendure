@@ -42,6 +42,21 @@ Private MySQL orders cannot transition to checkout. Do not configure mail, payme
 
 Before upgrading, keep the prior image and a verified backup of the schema and assets. For rollback, stop both roles before restoring the prior image; don't overlap workers from different releases. The scheduler table is additive, but only keep the upgraded schema with the old image after rehearsing that combination. Otherwise restore the pre-upgrade backup as a set; do not drop the scheduler table or edit migration history as part of an image rollback.
 
+### One private application container (Dokploy)
+
+Use the existing application and MySQL services; do not create a separate worker service. Build `store/Dockerfile` with the repository root as the build context. Override the application container command in exec form to `["node", "private-service.js"]` (equivalent to `node private-service.js` from the image's `/app/store` working directory). The image's default command is unchanged. The supervisor starts exactly one `node index.js server` and one `node index.js worker`; it never migrates, seeds, or imports. Run any required migrations separately before startup, and seed only a fresh schema as described above.
+
+- Use **one application replica**, a Docker restart policy that restarts on failure, and **stop-first** updates and rollbacks. Wait for the old container to stop before starting its replacement, so two workers never overlap. Send stop signals to the supervisor directly and allow at least 10 seconds before Docker forces termination. The supervisor forwards `SIGTERM` or `SIGINT` to both roles; an unexpected exit (even code zero) or a forced stop causes a nonzero supervisor exit. It allows eight seconds for graceful shutdown before sending `SIGKILL` to any remaining role.
+- Inject `DB_TYPE=mysql`, `DB_HOST` (the private MySQL service DNS name), `DB_PORT`, `DB_NAME`, `DB_USERNAME`, `DB_PASSWORD`, `ADMIN_PASSWORD`, and `COOKIE_SECRET` as runtime environment variables, using the restricted runtime account. The supervisor does not load an `.env` file. No repository secrets or migration credentials belong in the application's runtime environment.
+- Mount a persistent volume at `/app/store/data/assets`, writable by the image's `node` user. Reuse it across image updates and include it in backups alongside the database.
+- **Publish no ports and configure no domain, ingress, or proxy route.** The API binds IPv4 loopback (`127.0.0.1:3000`) inside the app container in this mode only. Probe from inside that container using an authorized Docker session:
+
+```sh
+docker exec "$APP_CONTAINER" node -e 'fetch("http://127.0.0.1:3000/health", {signal: AbortSignal.timeout(5000)}).then(async response => { if (!response.ok || (await response.json()).status !== "ok") throw new Error("Unhealthy API"); console.log("API is healthy"); }).catch(error => { console.error(error.message); process.exitCode = 1; });'
+```
+
+This confirms API liveness only; verify worker and scheduler processing separately. No rollout or release is implied by using this command.
+
 ### Opt-in Docker upgrade and rollback smoke test
 
 On a disposable local Docker host, use Node 24 and a Docker CLI with access to `/var/run/docker.sock`. Have `mysql:8.4` and two reviewed `store/Dockerfile` images already loaded in that daemon. Pass the local image IDs or tags in this order (the tags below are examples):
@@ -60,7 +75,13 @@ Built both images from the repository root with `docker build -f store/Dockerfil
 
 The dedicated managed MySQL service passed a separate migration check over private service DNS. Both migrations applied to the empty application schema (93 tables), and a rerun reported no pending migrations. The migration and runtime accounts had nine and four schema privileges respectively. Both were locked after verification. No seed or fixture was written to that service.
 
-**T007 remains open.** Configure the managed application's Dockerfile path (`store/Dockerfile`) and build context (`.`), persistent assets and private access. Provision fresh deployment secrets and unlock only the role in use. Seed once with the runtime role, then verify both supervised processes, restart and rollback under Dokploy. Review the existing bootstrap account's system-schema grants before launch. Keep WordPress authoritative.
+### T007 private service checks · 2027-01-02
+
+The previous test images were no longer in the destination Docker cache. A fresh build from `1880b22` was archived privately, removed from Docker and loaded again with the same image ID. On a disposable internal network, the restored image served the Arabic fixture and its asset. The supervisor candidate bound port 3000 to container loopback only. Stopping its worker caused the supervisor to shut down the API and exit with an error. Docker restarted the container once. Both roles returned, and the reindex and scheduled housekeeping jobs each completed in one attempt before and after restart.
+
+Dokploy now has the store build path, asset volume, private command, runtime settings and health probe. The managed database was seeded **once** with the restricted runtime account. Keep the migration account locked between migrations. A one-off loopback check against that service returned HTTP 200 on `/health`, KWD as the only currency, and zero products. Do not seed it again.
+
+**T007 remains open.** Verify the supervised rollout, persistent assets, restart and rollback under Dokploy. Images predating the supervisor cannot use the new command. For those images, stop the managed app and rehearse the previous two-role configuration on an isolated network. Review the existing bootstrap account's system-schema grants before launch. Keep WordPress authoritative.
 
 ## Fresh local preview
 

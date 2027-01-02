@@ -5,6 +5,7 @@ const v = require('@vendure/core');
 const { AssetServerPlugin } = require('@vendure/asset-server-plugin');
 const express = require('express');
 const { resolveDatabase, connectionOptions } = require('./database');
+const { PRIVATE_SERVICE_FLAG, resolvePrivateDatabase } = require('./private-service');
 const { seedKuwait } = require('./seed');
 
 class FilsStrategy extends v.DefaultMoneyStrategy {
@@ -18,7 +19,8 @@ const privateOrderGuard = {
 };
 
 function createConfig(env, mode = 'server') {
-    const database = resolveDatabase(env, mode);
+    const privateService = env[PRIVATE_SERVICE_FLAG] !== undefined;
+    const database = privateService ? resolvePrivateDatabase(env, mode) : resolveDatabase(env, mode);
     const privateMySql = database.type === 'mysql';
     // One-shot seed and import use bootstrapWorker too, but must never poll scheduler triggers.
     const withScheduler = privateMySql && ['server', 'worker', 'migrate'].includes(mode);
@@ -26,7 +28,7 @@ function createConfig(env, mode = 'server') {
         throw Error('Missing store secrets');
     return {
         apiOptions: {
-            hostname: database.type === 'sqlite' ? '127.0.0.1' : '0.0.0.0',
+            hostname: privateService || database.type === 'sqlite' ? '127.0.0.1' : '0.0.0.0',
             port: 3000,
             adminApiPath: 'admin-api',
             shopApiPath: 'shop-api',
@@ -128,7 +130,7 @@ async function run(mode, env) {
 }
 
 if (require.main === module) {
-    if (fs.existsSync('.env')) process.loadEnvFile();
+    if (process.env[PRIVATE_SERVICE_FLAG] === undefined && fs.existsSync('.env')) process.loadEnvFile();
     run(process.argv[2] || 'server', process.env).catch((error) => {
         console.error(error);
         process.exit(1);
